@@ -40,6 +40,9 @@ WINDOW_TITLE = "AgyPrompt"
 IPC_PORT_FILE = os.path.join(
     os.environ.get("LOCALAPPDATA") or USER_HOME, "AgyPrompt", "ipc.json"
 )
+MODEL_CONFIG_FILE = os.path.join(
+    os.environ.get("LOCALAPPDATA") or USER_HOME, "AgyPrompt", "model.txt"
+)
 _UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
@@ -107,6 +110,37 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .header-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    -webkit-app-region: no-drag;
+  }
+  .model-select {
+    appearance: auto;
+    color-scheme: dark;
+    max-width: 195px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    color: #cbd5e1;
+    font-family: inherit;
+    font-size: 10.5px;
+    font-weight: 500;
+    outline: none;
+    cursor: pointer;
+    transition: background 0.12s, border-color 0.12s, color 0.12s;
+  }
+  .model-select:hover, .model-select:focus {
+    background: rgba(255, 255, 255, 0.12);
+    border-color: rgba(56, 189, 248, 0.50);
+    color: #f8fafc;
+  }
+  .model-select option {
+    background: #0f1626;
+    color: #e2e8f0;
   }
   .esc-pill {
     font-size: 10.5px;
@@ -233,7 +267,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <span>ANTIGRAVITY</span>
         <span id="targetChip" class="chip" style="display:none"></span>
       </div>
-      <span class="esc-pill" onclick="pywebview.api.close_popup()">Esc</span>
+      <div class="header-right">
+        <select id="modelSelect" class="model-select" title="Model"></select>
+        <span class="esc-pill" onclick="pywebview.api.close_popup()">Esc</span>
+      </div>
     </div>
 
     <div class="input-wrap">
@@ -264,10 +301,40 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   const chip = document.getElementById("targetChip");
   const copyBtn = document.getElementById("copyBtn");
   const notifyBtn = document.getElementById("notifyBtn");
+  const modelSelect = document.getElementById("modelSelect");
   let openedAt = Date.now();
   let isBusy = false;
 
-  function resetPopup(targetName) {
+  function populateModels(models, selected) {
+    const cur = selected !== undefined ? selected : modelSelect.value;
+    modelSelect.innerHTML = "";
+    const defOpt = document.createElement("option");
+    defOpt.value = "";
+    defOpt.textContent = "Default";
+    modelSelect.appendChild(defOpt);
+    let found = cur === "";
+    for (const m of (models || [])) {
+      const opt = document.createElement("option");
+      opt.value = m.id;
+      opt.textContent = m.label || m.id;
+      if (m.id === cur) found = true;
+      modelSelect.appendChild(opt);
+    }
+    if (cur && !found) {
+      const opt = document.createElement("option");
+      opt.value = cur;
+      opt.textContent = cur;
+      modelSelect.appendChild(opt);
+    }
+    modelSelect.value = cur || "";
+  }
+
+  modelSelect.addEventListener("change", () => {
+    pywebview.api.set_model(modelSelect.value);
+    setTimeout(() => input.focus(), 10);
+  });
+
+  function resetPopup(targetName, models, selectedModel) {
     openedAt = Date.now();
     isBusy = false;
     input.value = "";
@@ -276,6 +343,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     copyBtn.textContent = "Copy Answer";
     notifyBtn.textContent = "Send to Phone";
     hint.innerHTML = '<span><kbd>Enter</kbd>Quick answer</span><span><kbd>Ctrl+Enter</kbd>Terminal</span><span><kbd>Alt+Space</kbd>Toggle</span>';
+    if (models !== undefined) {
+      populateModels(models, selectedModel);
+    }
     if (targetName) {
       chip.textContent = targetName;
       chip.style.display = "inline-block";
@@ -322,6 +392,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
   window.addEventListener("blur", () => {
     if (Date.now() - openedAt < 350) return;
+    if (document.activeElement === modelSelect) return;
     if (!isBusy && !answerWrap.classList.contains("visible")) {
       pywebview.api.close_popup();
     }
@@ -478,9 +549,52 @@ def _ps_single_quote(s: str) -> str:
     return "'" + s.replace("'", "''") + "'"
 
 
-def _build_agy_args(prompt: str, target_path: str | None) -> tuple[str, list[str]]:
+def _load_saved_model() -> str:
+    try:
+        with open(MODEL_CONFIG_FILE, "r", encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
+
+def _save_saved_model(model_id: str) -> None:
+    try:
+        os.makedirs(os.path.dirname(MODEL_CONFIG_FILE), exist_ok=True)
+        with open(MODEL_CONFIG_FILE, "w", encoding="utf-8") as fh:
+            fh.write((model_id or "").strip())
+    except OSError:
+        pass
+
+
+def _fetch_available_models() -> list[dict[str, str]]:
+    models: list[dict[str, str]] = []
+    try:
+        proc = subprocess.run(
+            [AGY_EXE, "models"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=CREATE_NO_WINDOW,
+            timeout=10,
+        )
+        for line in (proc.stdout or "").splitlines():
+            if "\t" in line:
+                mid, label = line.split("\t", 1)
+                mid = mid.strip()
+                label = label.strip()
+                if mid:
+                    models.append({"id": mid, "label": label or mid})
+    except Exception:
+        pass
+    return models
+
+
+def _build_agy_args(prompt: str, target_path: str | None, model: str | None = None) -> tuple[str, list[str]]:
     cwd = DEFAULT_CWD
     args: list[str] = []
+    if model:
+        args.extend(["--model", model])
     if target_path and os.path.exists(target_path):
         if os.path.isdir(target_path):
             cwd = target_path
@@ -544,8 +658,8 @@ def _spawn_terminal_encoded(cwd: str, ps_command: str) -> None:
             subprocess.Popen(["powershell.exe", *ps_args], cwd=safe_cwd)
 
 
-def _launch_interactive(prompt: str, target_path: str | None) -> None:
-    cwd, final_args = _build_agy_args(prompt, target_path)
+def _launch_interactive(prompt: str, target_path: str | None, model: str | None = None) -> None:
+    cwd, final_args = _build_agy_args(prompt, target_path, model)
     prompt_text = final_args[-1] if final_args and not final_args[-1].startswith("--") and (len(final_args) == 1 or final_args[-2] != "--add-dir") else ""
     extra_args = final_args[:-1] if prompt_text else final_args
     cmd_parts = [f"& {_ps_single_quote(AGY_EXE)}", "--remote-control"]
@@ -568,6 +682,25 @@ class PromptBridge:
         self._continued = False
         self._gen = 0
         self._lock = threading.Lock()
+        self.selected_model: str = _load_saved_model()
+        self.models: list[dict[str, str]] = []
+        threading.Thread(target=self._refresh_models, daemon=True).start()
+
+    def _refresh_models(self) -> None:
+        fetched = _fetch_available_models()
+        if fetched:
+            self.models = fetched
+            if self.win:
+                try:
+                    self.win.evaluate_js(
+                        f"populateModels({json.dumps(self.models)}, {json.dumps(self.selected_model)})"
+                    )
+                except Exception:
+                    pass
+
+    def set_model(self, model_id: str) -> None:
+        self.selected_model = (model_id or "").strip()
+        _save_saved_model(self.selected_model)
 
     def _find_hwnd(self) -> int:
         if not self.hwnd:
@@ -592,7 +725,9 @@ class PromptBridge:
                 hwnd = self._find_hwnd()
                 _style_window_hwnd(hwnd)
                 _center_window_hwnd(hwnd, HEIGHT_COMPACT)
-                self.win.evaluate_js(f"resetPopup({json.dumps(name)})")
+                self.win.evaluate_js(
+                    f"resetPopup({json.dumps(name)}, {json.dumps(self.models)}, {json.dumps(self.selected_model)})"
+                )
             except Exception:
                 pass
         hwnd = self._find_hwnd()
@@ -624,7 +759,7 @@ class PromptBridge:
         p = (prompt or "").strip()
         if not p and not self.target_path:
             return
-        _launch_interactive(p, self.target_path)
+        _launch_interactive(p, self.target_path, self.selected_model)
         self.close_popup()
 
     def run_inline(self, prompt: str) -> None:
@@ -633,6 +768,7 @@ class PromptBridge:
             return
         self._busy = True
         gen = self._gen
+        model = self.selected_model
         hwnd = self._find_hwnd()
         _center_window_hwnd(hwnd, HEIGHT_EXPANDED)
         if self.win:
@@ -642,7 +778,7 @@ class PromptBridge:
                 pass
 
         def _worker():
-            cwd, final_args = _build_agy_args(p, self.target_path)
+            cwd, final_args = _build_agy_args(p, self.target_path, model)
             prompt_text = final_args[-1]
             extra_args = final_args[:-1]
             if self._inline_conv_id:
@@ -686,7 +822,8 @@ class PromptBridge:
     def continue_terminal(self) -> None:
         self._continued = True
         conv_id = self._inline_conv_id if (self._inline_conv_id and _UUID_RE.match(self._inline_conv_id)) else None
-        conv_flag = f"--remote-control --conversation {_ps_single_quote(conv_id)}" if conv_id else "--remote-control --continue"
+        model_flag = f" --model {_ps_single_quote(self.selected_model)}" if self.selected_model else ""
+        conv_flag = f"--remote-control --conversation {_ps_single_quote(conv_id)}{model_flag}" if conv_id else f"--remote-control --continue{model_flag}"
         ps_cmd = f"& {_ps_single_quote(AGY_EXE)} {conv_flag}"
         _spawn_terminal_encoded(DEFAULT_CWD, ps_cmd)
         self.close_popup()

@@ -12,6 +12,7 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -25,6 +26,10 @@ namespace AntigravityOS
         private static readonly string AgyExe = System.IO.Path.Combine(UserHome, @"AppData\Local\agy\bin\agy.exe");
         private static readonly string WtExe = System.IO.Path.Combine(UserHome, @"AppData\Local\Microsoft\WindowsApps\wt.exe");
         private static readonly string DefaultCwd = UserHome;
+        private static readonly string ModelConfigFile = System.IO.Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "AgyPrompt",
+            "model.txt");
         private const string PipeName = "AntigravityPromptPipe";
         private const string MutexName = @"Local\AntigravityPromptDaemon";
 
@@ -187,6 +192,12 @@ namespace AntigravityOS
             thread.Start();
         }
 
+        public class ModelOption
+        {
+            public string Id { get; set; }
+            public string Label { get; set; }
+        }
+
         public class PromptWindow : Window
         {
             private readonly bool _daemonMode;
@@ -196,12 +207,19 @@ namespace AntigravityOS
             private bool _continued;
             private int _gen;
             private DateTime _lastOpenedUtc = DateTime.MinValue;
+            private DateTime _modelPopupClosedUtc = DateTime.MinValue;
             private IntPtr _hwnd = IntPtr.Zero;
+            private string _selectedModel;
+            private List<ModelOption> _models = new List<ModelOption>();
 
             private readonly TextBox _input;
             private readonly TextBlock _hint;
             private readonly Border _chipBorder;
             private readonly TextBlock _chipText;
+            private readonly Border _modelBtn;
+            private readonly TextBlock _modelBtnText;
+            private readonly Popup _modelPopup;
+            private readonly StackPanel _modelListPanel;
             private readonly Grid _answerPanel;
             private readonly TextBox _answerBox;
             private readonly TextBlock _copyTxt;
@@ -211,6 +229,7 @@ namespace AntigravityOS
             {
                 _daemonMode = daemonMode;
                 _targetPath = targetPath;
+                _selectedModel = LoadSavedModel();
 
                 Title = "Antigravity";
                 Width = 680;
@@ -284,6 +303,47 @@ namespace AntigravityOS
                 DockPanel.SetDock(leftBrand, Dock.Left);
                 header.Children.Add(leftBrand);
 
+                var rightControls = new StackPanel();
+                rightControls.Orientation = Orientation.Horizontal;
+                rightControls.VerticalAlignment = VerticalAlignment.Center;
+                rightControls.HorizontalAlignment = HorizontalAlignment.Right;
+
+                _modelBtn = new Border();
+                _modelBtn.Margin = new Thickness(0, 0, 8, 0);
+                _modelBtn.CornerRadius = new CornerRadius(9);
+                _modelBtn.Padding = new Thickness(9, 2, 9, 2);
+                _modelBtn.Background = new SolidColorBrush(Color.FromArgb(20, 255, 255, 255));
+                _modelBtn.BorderBrush = new SolidColorBrush(Color.FromArgb(35, 255, 255, 255));
+                _modelBtn.BorderThickness = new Thickness(1);
+                _modelBtn.Cursor = Cursors.Hand;
+                _modelBtnText = new TextBlock();
+                _modelBtnText.FontFamily = new FontFamily("Segoe UI");
+                _modelBtnText.FontSize = 10.5;
+                _modelBtnText.Foreground = new SolidColorBrush(Color.FromRgb(203, 213, 225));
+                _modelBtnText.MaxWidth = 195;
+                _modelBtnText.TextTrimming = TextTrimming.CharacterEllipsis;
+                _modelBtn.Child = _modelBtnText;
+                _modelBtn.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+                {
+                    e.Handled = true;
+                };
+                _modelBtn.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
+                {
+                    e.Handled = true;
+                    if (_modelPopup.IsOpen)
+                    {
+                        _modelPopup.IsOpen = false;
+                        return;
+                    }
+                    if ((DateTime.UtcNow - _modelPopupClosedUtc).TotalMilliseconds < 180)
+                    {
+                        return;
+                    }
+                    RebuildModelPopup();
+                    _modelPopup.IsOpen = true;
+                };
+                rightControls.Children.Add(_modelBtn);
+
                 var escBtn = new Border();
                 escBtn.CornerRadius = new CornerRadius(9);
                 escBtn.Padding = new Thickness(8, 2, 8, 2);
@@ -291,7 +351,6 @@ namespace AntigravityOS
                 escBtn.BorderBrush = new SolidColorBrush(Color.FromArgb(25, 255, 255, 255));
                 escBtn.BorderThickness = new Thickness(1);
                 escBtn.Cursor = Cursors.Hand;
-                escBtn.HorizontalAlignment = HorizontalAlignment.Right;
                 var escTxt = new TextBlock();
                 escTxt.Text = "Esc";
                 escTxt.FontSize = 10;
@@ -302,8 +361,37 @@ namespace AntigravityOS
                     e.Handled = true;
                     Dismiss();
                 };
-                DockPanel.SetDock(escBtn, Dock.Right);
-                header.Children.Add(escBtn);
+                rightControls.Children.Add(escBtn);
+
+                DockPanel.SetDock(rightControls, Dock.Right);
+                header.Children.Add(rightControls);
+
+                _modelListPanel = new StackPanel();
+                var modelScroll = new ScrollViewer();
+                modelScroll.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
+                modelScroll.MaxHeight = 260;
+                modelScroll.Content = _modelListPanel;
+
+                var popupBorder = new Border();
+                popupBorder.CornerRadius = new CornerRadius(10);
+                popupBorder.Background = new SolidColorBrush(Color.FromArgb(245, 15, 22, 38));
+                popupBorder.BorderBrush = new SolidColorBrush(Color.FromArgb(55, 255, 255, 255));
+                popupBorder.BorderThickness = new Thickness(1);
+                popupBorder.Padding = new Thickness(4);
+                popupBorder.MinWidth = 210;
+                popupBorder.Child = modelScroll;
+
+                _modelPopup = new Popup();
+                _modelPopup.AllowsTransparency = true;
+                _modelPopup.StaysOpen = false;
+                _modelPopup.PlacementTarget = _modelBtn;
+                _modelPopup.Placement = PlacementMode.Bottom;
+                _modelPopup.VerticalOffset = 4;
+                _modelPopup.Child = popupBorder;
+                _modelPopup.Closed += delegate
+                {
+                    _modelPopupClosedUtc = DateTime.UtcNow;
+                };
 
                 stack.Children.Add(header);
 
@@ -435,8 +523,10 @@ namespace AntigravityOS
                 stack.Children.Add(_answerPanel);
 
                 Content = card;
+                UpdateModelButtonText();
                 UpdateTargetChip();
                 PositionWindow();
+                StartRefreshModels();
 
                 SourceInitialized += OnSourceInitialized;
                 Deactivated += OnDeactivated;
@@ -445,7 +535,14 @@ namespace AntigravityOS
                     if (e.Key == Key.Escape)
                     {
                         e.Handled = true;
-                        Dismiss();
+                        if (_modelPopup.IsOpen)
+                        {
+                            _modelPopup.IsOpen = false;
+                        }
+                        else
+                        {
+                            Dismiss();
+                        }
                     }
                 };
             }
@@ -580,9 +677,119 @@ namespace AntigravityOS
                 }
             }
 
+            private void StartRefreshModels()
+            {
+                var t = new Thread(delegate()
+                {
+                    List<ModelOption> fetched = FetchAvailableModels();
+                    if (fetched.Count > 0)
+                    {
+                        Dispatcher.BeginInvoke((Action)delegate()
+                        {
+                            _models = fetched;
+                            UpdateModelButtonText();
+                        });
+                    }
+                });
+                t.IsBackground = true;
+                t.Start();
+            }
+
+            private void UpdateModelButtonText()
+            {
+                if (string.IsNullOrEmpty(_selectedModel))
+                {
+                    _modelBtnText.Text = "Default ▾";
+                    return;
+                }
+                string label = _selectedModel;
+                foreach (ModelOption m in _models)
+                {
+                    if (string.Equals(m.Id, _selectedModel, StringComparison.OrdinalIgnoreCase))
+                    {
+                        label = m.Label;
+                        break;
+                    }
+                }
+                _modelBtnText.Text = label + " ▾";
+            }
+
+            private void RebuildModelPopup()
+            {
+                _modelListPanel.Children.Clear();
+                var items = new List<ModelOption>();
+                items.Add(new ModelOption { Id = "", Label = "Default" });
+                bool foundSelected = string.IsNullOrEmpty(_selectedModel);
+                foreach (ModelOption m in _models)
+                {
+                    items.Add(m);
+                    if (string.Equals(m.Id, _selectedModel, StringComparison.OrdinalIgnoreCase))
+                    {
+                        foundSelected = true;
+                    }
+                }
+                if (!foundSelected)
+                {
+                    items.Add(new ModelOption { Id = _selectedModel, Label = _selectedModel });
+                }
+
+                foreach (ModelOption opt in items)
+                {
+                    bool isSelected = string.Equals(opt.Id ?? "", _selectedModel ?? "", StringComparison.OrdinalIgnoreCase);
+                    var itemBorder = new Border();
+                    itemBorder.CornerRadius = new CornerRadius(6);
+                    itemBorder.Padding = new Thickness(10, 6, 10, 6);
+                    itemBorder.Cursor = Cursors.Hand;
+                    itemBorder.Background = isSelected
+                        ? new SolidColorBrush(Color.FromArgb(45, 56, 189, 248))
+                        : Brushes.Transparent;
+
+                    var row = new DockPanel();
+                    var checkTxt = new TextBlock();
+                    checkTxt.Text = isSelected ? "✓ " : "   ";
+                    checkTxt.FontFamily = new FontFamily("Segoe UI Semibold");
+                    checkTxt.FontSize = 11.5;
+                    checkTxt.Foreground = new SolidColorBrush(Color.FromRgb(56, 189, 248));
+                    DockPanel.SetDock(checkTxt, Dock.Left);
+                    row.Children.Add(checkTxt);
+
+                    var lblTxt = new TextBlock();
+                    lblTxt.Text = opt.Label;
+                    lblTxt.FontFamily = new FontFamily("Segoe UI");
+                    lblTxt.FontSize = 11.5;
+                    lblTxt.Foreground = isSelected
+                        ? Brushes.White
+                        : new SolidColorBrush(Color.FromRgb(226, 232, 240));
+                    row.Children.Add(lblTxt);
+
+                    itemBorder.Child = row;
+                    itemBorder.MouseEnter += delegate
+                    {
+                        if (!isSelected) itemBorder.Background = new SolidColorBrush(Color.FromArgb(28, 255, 255, 255));
+                    };
+                    itemBorder.MouseLeave += delegate
+                    {
+                        itemBorder.Background = isSelected
+                            ? new SolidColorBrush(Color.FromArgb(45, 56, 189, 248))
+                            : Brushes.Transparent;
+                    };
+                    string chosenId = opt.Id ?? "";
+                    itemBorder.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+                    {
+                        e.Handled = true;
+                        _selectedModel = chosenId;
+                        SaveSavedModel(_selectedModel);
+                        UpdateModelButtonText();
+                        _modelPopup.IsOpen = false;
+                        FocusInput();
+                    };
+                    _modelListPanel.Children.Add(itemBorder);
+                }
+            }
+
             private void OnDeactivated(object sender, EventArgs e)
             {
-                if (!IsVisible || _busy || _answerPanel.Visibility == Visibility.Visible) return;
+                if (!IsVisible || _busy || _answerPanel.Visibility == Visibility.Visible || _modelPopup.IsOpen) return;
                 if ((DateTime.UtcNow - _lastOpenedUtc).TotalMilliseconds < 350) return;
                 Dismiss();
             }
@@ -622,12 +829,13 @@ namespace AntigravityOS
                 _answerPanel.Visibility = Visibility.Visible;
 
                 string target = _targetPath;
+                string model = _selectedModel;
                 string existingConv = _inlineConvId;
                 int myGen = _gen;
                 var t = new Thread(delegate()
                 {
                     string cwd;
-                    List<string> args = BuildAgyArgs(prompt, target, out cwd);
+                    List<string> args = BuildAgyArgs(prompt, target, model, out cwd);
                     string promptText = args[args.Count - 1];
                     args.RemoveAt(args.Count - 1);
 
@@ -711,6 +919,10 @@ namespace AntigravityOS
                 string flag = !string.IsNullOrEmpty(_inlineConvId)
                     ? "--remote-control --conversation " + PsQuote(_inlineConvId)
                     : "--remote-control --continue";
+                if (!string.IsNullOrEmpty(_selectedModel))
+                {
+                    flag += " --model " + PsQuote(_selectedModel);
+                }
                 string psCmd = "& " + PsQuote(AgyExe) + " " + flag;
                 OpenTerminal(DefaultCwd, psCmd);
                 Dismiss();
@@ -719,7 +931,7 @@ namespace AntigravityOS
             private void LaunchInteractive(string prompt)
             {
                 string cwd;
-                List<string> args = BuildAgyArgs(prompt, _targetPath, out cwd);
+                List<string> args = BuildAgyArgs(prompt, _targetPath, _selectedModel, out cwd);
                 string promptText = args[args.Count - 1];
                 args.RemoveAt(args.Count - 1);
 
@@ -733,6 +945,7 @@ namespace AntigravityOS
             private void Dismiss()
             {
                 _gen++;
+                _modelPopup.IsOpen = false;
                 if (!string.IsNullOrEmpty(_inlineConvId) && !_continued)
                 {
                     DeleteConversation(_inlineConvId);
@@ -766,10 +979,72 @@ namespace AntigravityOS
             return "'" + s.Replace("'", "''") + "'";
         }
 
-        private static List<string> BuildAgyArgs(string prompt, string targetPath, out string cwd)
+        private static string LoadSavedModel()
+        {
+            try
+            {
+                if (File.Exists(ModelConfigFile))
+                {
+                    return File.ReadAllText(ModelConfigFile, Encoding.UTF8).Trim();
+                }
+            }
+            catch { }
+            return "";
+        }
+
+        private static void SaveSavedModel(string modelId)
+        {
+            try
+            {
+                string dir = System.IO.Path.GetDirectoryName(ModelConfigFile);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                File.WriteAllText(ModelConfigFile, (modelId ?? "").Trim(), Encoding.UTF8);
+            }
+            catch { }
+        }
+
+        private static List<ModelOption> FetchAvailableModels()
+        {
+            var models = new List<ModelOption>();
+            try
+            {
+                var psi = new ProcessStartInfo(AgyExe, "models");
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.RedirectStandardOutput = true;
+                psi.StandardOutputEncoding = Encoding.UTF8;
+                using (var p = Process.Start(psi))
+                {
+                    string text = p.StandardOutput.ReadToEnd();
+                    p.WaitForExit(10000);
+                    foreach (string rawLine in text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        int tab = rawLine.IndexOf('\t');
+                        if (tab > 0)
+                        {
+                            string id = rawLine.Substring(0, tab).Trim();
+                            string label = rawLine.Substring(tab + 1).Trim();
+                            if (!string.IsNullOrEmpty(id))
+                            {
+                                models.Add(new ModelOption { Id = id, Label = string.IsNullOrEmpty(label) ? id : label });
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+            return models;
+        }
+
+        private static List<string> BuildAgyArgs(string prompt, string targetPath, string model, out string cwd)
         {
             cwd = DefaultCwd;
             var args = new List<string>();
+            if (!string.IsNullOrEmpty(model))
+            {
+                args.Add("--model");
+                args.Add(model);
+            }
             if (!string.IsNullOrEmpty(targetPath) && (File.Exists(targetPath) || Directory.Exists(targetPath)))
             {
                 if (Directory.Exists(targetPath))
